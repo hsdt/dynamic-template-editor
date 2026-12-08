@@ -469,7 +469,7 @@ export default {
         styleActiveLine: true,
       },
       scriptDebounceTimer: null as ReturnType<typeof setTimeout> | null,
-      clickTimeout: null as ReturnType<typeof setTimeout> | null,
+      preClickState: null as { originCid: string; selectedCid: string; time: number } | null,
     };
   },
   computed: {
@@ -530,6 +530,7 @@ export default {
     editMode: {
       handler(newVal) {
         if (!newVal) {
+          this.preClickState = null;
           this.selectedCid = '';
           this.lastDblClickOriginCid = '';
           this.selectedNode = null;
@@ -551,11 +552,17 @@ export default {
     await this.evalScript();
   },
   beforeUnmount() {
-    document.removeEventListener('keydown', this.onPrintShortcut);
-    if (this.clickTimeout) {
-      clearTimeout(this.clickTimeout);
-      this.clickTimeout = null;
+    const contentEl = this.$refs['content'] as HTMLElement | undefined;
+    if (contentEl) {
+      contentEl.removeEventListener('click', this.elementClickHandler as EventListener);
+      contentEl.removeEventListener('dblclick', this.elementDblClickHandler as EventListener);
+      contentEl.removeEventListener('contextmenu', this.contextMenuHandler as EventListener);
+      contentEl.removeEventListener('dragover', this.elementDragOverHandler as EventListener);
+      contentEl.removeEventListener('dragleave', this.elementDragLeaveHandler as EventListener);
+      contentEl.removeEventListener('drop', this.elementDropHandler as EventListener);
     }
+    document.removeEventListener('keydown', this.onPrintShortcut);
+    this.preClickState = null;
     if (this.scriptDebounceTimer) {
       clearTimeout(this.scriptDebounceTimer);
       this.scriptDebounceTimer = null;
@@ -786,6 +793,7 @@ export default {
       this.rootNode.genComponentId();
       this.rootNode.setAttribute('c-id', this.rootId);
       if (this.selectedCid && this.selectedCid !== this.rootId && !this.rootNode.querySelector(`[c-id=${this.selectedCid}]`)) {
+        this.preClickState = null;
         this.selectedCid = '';
         this.lastDblClickOriginCid = '';
       }
@@ -910,27 +918,21 @@ export default {
     },
 
     attachEventListeners(rootEl: HTMLElement) {
-      const elements = rootEl.querySelectorAll('[c-id]');
+      // Remove existing delegated listeners
+      rootEl.removeEventListener('click', this.elementClickHandler as EventListener);
+      rootEl.removeEventListener('dblclick', this.elementDblClickHandler as EventListener);
+      rootEl.removeEventListener('contextmenu', this.contextMenuHandler as EventListener);
+      rootEl.removeEventListener('dragover', this.elementDragOverHandler as EventListener);
+      rootEl.removeEventListener('dragleave', this.elementDragLeaveHandler as EventListener);
+      rootEl.removeEventListener('drop', this.elementDropHandler as EventListener);
 
-      // Remove existing listeners
-      rootEl.removeEventListener('contextmenu', this.contextMenuHandler);
+      const elements = rootEl.querySelectorAll('[c-id]');
       elements.forEach((el) => {
         el.classList.remove('empty-placeholder');
-        el.removeEventListener('click', this.elementClickHandler as EventListener);
-        el.removeEventListener('dblclick', this.elementDblClickHandler as EventListener);
-        el.removeEventListener('contextmenu', this.contextMenuHandler as EventListener);
-        el.removeEventListener('dragover', this.elementDragOverHandler as EventListener);
-        el.removeEventListener('dragleave', this.elementDragLeaveHandler as EventListener);
-        el.removeEventListener('drop', this.elementDropHandler as EventListener);
-      });
-
-      // Add new contextmenu & drag listeners
-      rootEl.addEventListener('contextmenu', this.contextMenuHandler);
-      elements.forEach(el => {
+        if (!this.editMode) return;
         const cid = el.getAttribute('c-id');
         const fakeElement = this.rootNode.querySelector(`[c-id=${cid}]`);
         if (
-          this.editMode &&
           fakeElement?.childNodes.length === 0 &&
           !fakeElement.isClosingTag &&
           (!el.getAttribute('style') || el.getAttribute('style')?.trim() === '') &&
@@ -939,16 +941,17 @@ export default {
         ) {
           el.classList.add('empty-placeholder');
         }
-
-        el.addEventListener('contextmenu', this.contextMenuHandler as EventListener);
-        if (this.editMode) {
-          el.addEventListener('click', this.elementClickHandler as EventListener);
-          el.addEventListener('dblclick', this.elementDblClickHandler as EventListener);
-          el.addEventListener('dragover', this.elementDragOverHandler as EventListener);
-          el.addEventListener('dragleave', this.elementDragLeaveHandler as EventListener);
-          el.addEventListener('drop', this.elementDropHandler as EventListener);
-        }
       });
+
+      // Delegate interaction events on rootEl so dynamic nodes (v-if / v-for / async) work immediately
+      rootEl.addEventListener('contextmenu', this.contextMenuHandler as EventListener);
+      if (this.editMode) {
+        rootEl.addEventListener('click', this.elementClickHandler as EventListener);
+        rootEl.addEventListener('dblclick', this.elementDblClickHandler as EventListener);
+        rootEl.addEventListener('dragover', this.elementDragOverHandler as EventListener);
+        rootEl.addEventListener('dragleave', this.elementDragLeaveHandler as EventListener);
+        rootEl.addEventListener('drop', this.elementDropHandler as EventListener);
+      }
     },
 
     isSameOrAncestorCid(ancestorCid: string, childCid: string): boolean {
@@ -966,40 +969,50 @@ export default {
 
     elementClickHandler(e: MouseEvent) {
       if (!this.editMode) return;
+      const container = e.currentTarget as HTMLElement | null;
+      const targetEl = (e.target as HTMLElement | null)?.closest?.('[c-id]') as HTMLElement | null;
+      if (!targetEl || !container?.contains(targetEl)) return;
       e.preventDefault();
       e.stopPropagation();
-      const targetEl = e.currentTarget as HTMLElement;
-      const cid = targetEl?.getAttribute('c-id');
-      if (!cid) return;
 
-      if (this.clickTimeout) {
-        clearTimeout(this.clickTimeout);
-        this.clickTimeout = null;
+      const cid = targetEl.getAttribute('c-id');
+      if (!cid) return;
+      if (e.detail > 1 && (this.preClickState?.originCid === cid || this.lastDblClickOriginCid === cid)) {
+        return;
       }
 
-      this.clickTimeout = setTimeout(() => {
-        this.selectedCid = cid;
-        this.lastDblClickOriginCid = cid;
-        this.emitSelection(cid);
-        if (cid === this.rootId) this.unHighlightElement();
-        else this.highlightElement(targetEl);
-        this.clickTimeout = null;
-      }, 200);
+      if (cid === this.rootId) {
+        this.preClickState = null;
+        this.selectedCid = this.rootId;
+        this.lastDblClickOriginCid = '';
+        this.selectedNode = null;
+        this.unHighlightElement();
+        this.emitSelection(this.rootId);
+        return;
+      }
+
+      this.preClickState = {
+        originCid: cid,
+        selectedCid: this.selectedCid,
+        time: Date.now(),
+      };
+      this.selectedCid = cid;
+      this.lastDblClickOriginCid = cid;
+      this.emitSelection(cid);
+      this.highlightElement(targetEl);
     },
 
     elementDblClickHandler(e: MouseEvent) {
       if (!this.editMode) return;
+      const container = e.currentTarget as HTMLElement | null;
+      const targetEl = (e.target as HTMLElement | null)?.closest?.('[c-id]') as HTMLElement | null;
+      if (!targetEl || !container?.contains(targetEl)) return;
       e.preventDefault();
       e.stopPropagation();
+      window.getSelection?.()?.removeAllRanges?.();
 
-      if (this.clickTimeout) {
-        clearTimeout(this.clickTimeout);
-        this.clickTimeout = null;
-      }
-
-      const targetEl = e.currentTarget as HTMLElement;
-      const clickedCid = targetEl?.getAttribute('c-id') || undefined;
-      this.targetParentElement(clickedCid);
+      const clickedCid = targetEl.getAttribute('c-id') || undefined;
+      this.targetParentElement(clickedCid, targetEl);
     },
 
     onCanvasClick(e: MouseEvent) {
@@ -1007,10 +1020,7 @@ export default {
       const target = e.target as HTMLElement | null;
       const hitCidEl = target?.closest?.('[c-id]') as HTMLElement | null;
       if (!hitCidEl || hitCidEl.getAttribute('c-id') === this.rootId) {
-        if (this.clickTimeout) {
-          clearTimeout(this.clickTimeout);
-          this.clickTimeout = null;
-        }
+        this.preClickState = null;
         this.selectedCid = this.rootId;
         this.lastDblClickOriginCid = '';
         this.selectedNode = null;
@@ -1021,43 +1031,50 @@ export default {
 
     onCanvasDblClick() {
       if (!this.editMode) return;
-      if (this.clickTimeout) {
-        clearTimeout(this.clickTimeout);
-        this.clickTimeout = null;
-      }
       this.targetParentElement();
     },
 
-    targetParentElement(fallbackCid?: string) {
+    targetParentElement(fallbackCid?: string, originEl?: HTMLElement | null) {
+      const contentRoot = (this.$refs['content'] as HTMLElement) || document;
       let currentCid: string | undefined;
 
       if (fallbackCid) {
-        const hasValidSelection =
-          Boolean(this.selectedCid) &&
-          this.selectedCid !== this.rootId &&
-          Boolean(this.rootNode.querySelector(`[c-id=${this.selectedCid}]`));
+        const prevSelectedCid =
+          this.preClickState &&
+          this.preClickState.originCid === fallbackCid &&
+          Date.now() - this.preClickState.time < 1000
+            ? this.preClickState.selectedCid
+            : this.selectedCid;
+        this.preClickState = null;
 
         const shouldContinueClimbing =
-          hasValidSelection &&
-          (this.selectedCid === fallbackCid ||
-            (this.lastDblClickOriginCid === fallbackCid &&
-              this.isSameOrAncestorCid(this.selectedCid, fallbackCid)));
+          Boolean(prevSelectedCid) &&
+          prevSelectedCid !== this.rootId &&
+          Boolean(this.rootNode.querySelector(`[c-id=${prevSelectedCid}]`)) &&
+          this.isSameOrAncestorCid(prevSelectedCid, fallbackCid);
 
         if (shouldContinueClimbing) {
-          currentCid = this.selectedCid;
+          currentCid = prevSelectedCid;
         } else {
           this.lastDblClickOriginCid = fallbackCid;
           currentCid = fallbackCid;
         }
-      } else if (this.selectedCid && this.selectedCid !== this.rootId) {
-        currentCid = this.selectedCid;
+      } else {
+        this.preClickState = null;
+        if (this.selectedCid && this.selectedCid !== this.rootId) {
+          currentCid = this.selectedCid;
+        }
       }
 
       if (!currentCid || currentCid === this.rootId) return;
 
-      const contentRoot = (this.$refs['content'] as HTMLElement) || document;
+      const findDomElement = (cid: string): HTMLElement | null => {
+        const closest = originEl?.closest?.(`[c-id="${cid}"]`) as HTMLElement | null;
+        if (closest && contentRoot.contains(closest)) return closest;
+        return contentRoot.querySelector(`[c-id="${cid}"]`) as HTMLElement | null;
+      };
 
-      // 1. Tìm node cha trong virtual tree
+      // 1. Tìm node cha trong virtual tree (bỏ qua wrapper ảo như <template> không có DOM thực)
       let parentCid: string | null = null;
       let parentNode: VirtualNode | null = null;
 
@@ -1065,11 +1082,15 @@ export default {
       if (currentNode && currentNode.parentNode) {
         parentNode = currentNode.parentNode;
         parentCid = parentNode.getAttribute('c-id') || null;
+        while (parentNode && parentCid && parentCid !== this.rootId && !findDomElement(parentCid)) {
+          parentNode = parentNode.parentNode || null;
+          parentCid = parentNode?.getAttribute('c-id') || null;
+        }
       }
 
       // 2. Fallback tìm qua real DOM nếu virtual tree chưa liên kết
       if (!parentCid) {
-        const domEl = contentRoot.querySelector(`[c-id="${currentCid}"]`);
+        const domEl = findDomElement(currentCid);
         const domParent = domEl?.parentElement?.closest('[c-id]');
         parentCid = domParent?.getAttribute('c-id') || null;
         if (parentCid) {
@@ -1087,26 +1108,23 @@ export default {
       }
 
       this.selectedCid = parentCid;
+      if (fallbackCid) {
+        this.lastDblClickOriginCid = fallbackCid;
+      }
       if (this.selectedNode) {
         this.selectedNode = parentNode;
       }
       this.emitSelection(parentCid);
 
-      this.$nextTick(() => {
-        const el = contentRoot.querySelector(`[c-id="${parentCid}"]`) as HTMLElement | null;
-        if (el) {
-          this.highlightElement(el);
-          el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-        }
-      });
+      const el = findDomElement(parentCid);
+      if (el) {
+        this.highlightElement(el);
+        el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
     },
 
     onCanvasContextMenu(e: MouseEvent) {
       if (!this.editMode) return;
-      if (this.clickTimeout) {
-        clearTimeout(this.clickTimeout);
-        this.clickTimeout = null;
-      }
       e.preventDefault();
       e.stopPropagation();
       this.onContextMenu(e);
@@ -1114,10 +1132,6 @@ export default {
 
     contextMenuHandler(e: MouseEvent) {
       if (!this.editMode) return;
-      if (this.clickTimeout) {
-        clearTimeout(this.clickTimeout);
-        this.clickTimeout = null;
-      }
       e.preventDefault();
       e.stopPropagation();
       this.onContextMenu(e);
@@ -1137,10 +1151,12 @@ export default {
     // --- Drag & Drop Handlers ---
     elementDragOverHandler(e: DragEvent) {
       if (!this.editMode) return;
+      const container = e.currentTarget as HTMLElement | null;
+      const targetEl = (e.target as HTMLElement | null)?.closest?.('[c-id]') as HTMLElement | null;
+      if (!targetEl || !container?.contains(targetEl)) return;
       e.preventDefault();
       e.stopPropagation();
 
-      const targetEl = e.currentTarget as HTMLElement;
       const cid = targetEl.getAttribute('c-id');
       if (!cid) return;
 
@@ -1159,12 +1175,18 @@ export default {
     },
 
     elementDragLeaveHandler(e: DragEvent) {
-      const targetEl = e.currentTarget as HTMLElement;
-      targetEl.classList.remove('drop-target-before', 'drop-target-after', 'drop-target-inside');
+      const container = e.currentTarget as HTMLElement | null;
+      const targetEl = (e.target as HTMLElement | null)?.closest?.('[c-id]') as HTMLElement | null;
+      if (targetEl && container?.contains(targetEl)) {
+        targetEl.classList.remove('drop-target-before', 'drop-target-after', 'drop-target-inside');
+      }
     },
 
     elementDropHandler(e: DragEvent) {
       if (!this.editMode) return;
+      const container = e.currentTarget as HTMLElement | null;
+      const targetEl = (e.target as HTMLElement | null)?.closest?.('[c-id]') as HTMLElement | null;
+      if (!targetEl || !container?.contains(targetEl)) return;
       e.preventDefault();
       e.stopPropagation();
       this.clearDropIndicators();
@@ -1172,7 +1194,7 @@ export default {
       const rawTemplate = e.dataTransfer?.getData('text/plain');
       if (!rawTemplate) return;
 
-      const targetCid = (e.currentTarget as HTMLElement).getAttribute('c-id') || this.currentDropTarget?.cid;
+      const targetCid = targetEl.getAttribute('c-id') || this.currentDropTarget?.cid;
       const position = this.currentDropTarget?.position || 'inside';
 
       this.insertTemplateAt(rawTemplate, targetCid, position);
