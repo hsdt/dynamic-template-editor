@@ -6,8 +6,8 @@ export interface EvalScriptResult {
   error: string | null;
 }
 
-// Constructor chuẩn cho hàm Async trong JS Engine
-const AsyncFunction = Object.getPrototypeOf(async function () { }).constructor;
+// Lấy AsyncFunction gốc lúc runtime để tránh bundler (vd Angular + Zone.js) downlevel async function thành Function thường
+const AsyncFunction = new Function('return Object.getPrototypeOf(async function () {}).constructor')();
 
 /**
  * Thực thi chuỗi mã JavaScript trong Async Sandbox khép kín với đầy đủ Vue 3 Composition APIs
